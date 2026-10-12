@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 import torch
 
 from tests.v1.sample.utils import create_allowed_token_ids
+from vllm import SamplingParams
 from vllm.platforms import current_platform
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import make_tensor_with_pad
 from vllm.v1.sample.logits_processor import LogitsProcessors
+from vllm.v1.sample.logits_processor.builtin import MinTokensLogitsProcessor
+from vllm.v1.sample.logits_processor.interface import BatchUpdate
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
@@ -198,6 +204,87 @@ def _create_weighted_output_token_list(
             output_token_ids_for_batch.extend([token_id for _ in range(index + 1)])
         output_token_ids.append(output_token_ids_for_batch)
     return output_token_ids, sorted_token_ids_in_output
+
+
+@pytest.mark.parametrize("min_tokens", [0, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize("predict_bonus_token", [False, True])
+def test_sampler_min_tokens_bonus_position(min_tokens: int, predict_bonus_token: bool):
+    """Bonus stop tokens use their own position; ordinary sampling is unchanged."""
+    device = torch.device("cpu")
+    output_token_ids = [[2] * n for n in (6, 6, 8, 7)]
+    spec_token_ids = [[2] * n for n in (3, 0, 1, 2)]
+    metadata = _create_default_sampling_metadata(0, 4, 4, device)
+    metadata.max_num_logprobs = None
+    metadata.output_token_ids = output_token_ids
+    metadata.spec_token_ids = spec_token_ids
+    processor = MinTokensLogitsProcessor(Mock(), device, False)
+    processor.update_state(
+        BatchUpdate(
+            batch_size=4,
+            removed=(),
+            added=[
+                (
+                    i,
+                    SamplingParams(min_tokens=min_tokens, stop_token_ids=[0, 1]),
+                    None,
+                    tokens,
+                )
+                for i, tokens in enumerate(output_token_ids)
+            ],
+            moved=(),
+        )
+    )
+    metadata.logitsprocs = LogitsProcessors([processor])
+    logits = torch.tensor([[2.0, 3.0, 1.0, 0.0]] * 4, device=device)
+
+    logits = Sampler().apply_logits_processors(
+        logits, metadata, predict_bonus_token=predict_bonus_token
+    )
+
+    expected = [
+        1
+        if len(tokens) + (len(drafts) if predict_bonus_token else 0) >= min_tokens
+        else 2
+        for tokens, drafts in zip(output_token_ids, spec_token_ids)
+    ]
+    assert logits.argmax(dim=-1).tolist() == expected
+    assert metadata.output_token_ids == [[2] * n for n in (6, 6, 8, 7)]
+
+    draft_counts = [len(drafts) for drafts in spec_token_ids]
+    draft_logits = torch.zeros((sum(draft_counts), 4), device=device)
+    processor.apply_with_spec_decode(draft_logits, draft_counts)
+    expected_mask = [
+        len(tokens) + position < min_tokens
+        for tokens, drafts in zip(output_token_ids, spec_token_ids)
+        for position in range(len(drafts))
+    ]
+    assert torch.isneginf(draft_logits[:, 0]).tolist() == expected_mask
+    assert torch.isneginf(draft_logits[:, 1]).tolist() == expected_mask
+
+
+def test_sampler_min_tokens_bonus_restores_structured_output_stop_tokens():
+    """A grammar allowing only stop tokens still has a valid bonus distribution."""
+    device = torch.device("cpu")
+    metadata = _create_default_sampling_metadata(0, 1, 4, device)
+    metadata.spec_token_ids = [[2]]
+    processor = MinTokensLogitsProcessor(Mock(), device, False)
+    params = SamplingParams(
+        min_tokens=2,
+        stop_token_ids=[0, 1],
+        structured_outputs=StructuredOutputsParams(json={"type": "boolean"}),
+    )
+    processor.update_state(
+        BatchUpdate(batch_size=1, removed=(), added=[(0, params, None, [])], moved=())
+    )
+    metadata.logitsprocs = LogitsProcessors([processor])
+    logits = torch.tensor([[1.0, 2.0, -float("inf"), -float("inf")]], device=device)
+
+    logits = Sampler().apply_logits_processors(
+        logits, metadata, predict_bonus_token=True
+    )
+
+    assert logits[0, :2].tolist() == [1.0, 2.0]
+    assert torch.isneginf(logits[0, 2:]).all()
 
 
 @pytest.mark.parametrize("device", DEVICES)
